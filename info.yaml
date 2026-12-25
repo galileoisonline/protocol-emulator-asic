@@ -21,36 +21,37 @@ project:
 
 # The pinout of your project. Leave unused pins blank. DO NOT delete or add any pins.
 # This section is for the datasheet/website. Use descriptive names (e.g., RX, TX, MOSI, SCL, SEG_A, etc.).
+# TEMPORARY names: the final pin positions are not decided yet.
 pinout:
   # Inputs
-  ui[0]: ""
-  ui[1]: ""
-  ui[2]: ""
-  ui[3]: ""
-  ui[4]: ""
-  ui[5]: ""
-  ui[6]: ""
-  ui[7]: ""
+  ui[0]: "host_clk"
+  ui[1]: "host_en"
+  ui[2]: "host_din"
+  ui[3]: "proto_in0"
+  ui[4]: "proto_in1"
+  ui[5]: "proto_in2"
+  ui[6]: "proto_in3"
+  ui[7]: "proto_in4"
 
   # Outputs
-  uo[0]: ""
-  uo[1]: ""
-  uo[2]: ""
-  uo[3]: ""
-  uo[4]: ""
-  uo[5]: ""
-  uo[6]: ""
-  uo[7]: ""
+  uo[0]: "host_dout"
+  uo[1]: "proto_out0"
+  uo[2]: "proto_out1"
+  uo[3]: "proto_out2"
+  uo[4]: "proto_out3"
+  uo[5]: "proto_out4"
+  uo[6]: "proto_out5"
+  uo[7]: "proto_out6"
 
   # Bidirectional pins
-  uio[0]: ""
-  uio[1]: ""
-  uio[2]: ""
-  uio[3]: ""
-  uio[4]: ""
-  uio[5]: ""
-  uio[6]: ""
-  uio[7]: ""
+  uio[0]: "proto_io0"
+  uio[1]: "proto_io1"
+  uio[2]: "proto_io2"
+  uio[3]: "proto_io3"
+  uio[4]: "proto_io4"
+  uio[5]: "proto_io5"
+  uio[6]: "proto_io6"
+  uio[7]: "proto_io7"
 
 # Do not change!
 yaml_version: 6
