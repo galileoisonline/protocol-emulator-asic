@@ -300,8 +300,14 @@ Index & Condition signal (16) \\
 \subsection{How long a row lasts}
 
 A row's actions happen on its first tick, and its question is asked on its last tick. A row
-that starts the timer and holds lasts exactly as many ticks as its wait number says. Any other
-row lasts one tick. Figure~\ref{fig:time} shows this for a row that waits 521 ticks.
+that starts the timer and holds lasts exactly as many ticks as its wait number says, except when
+that number is 0. Any other row lasts one tick. Figure~\ref{fig:time} shows this for a row that
+waits 521 ticks.
+
+\textbf{A wait of 0 acts as if the row had no wait.} The row still lasts one tick, the same as a wait of
+1, because every row needs a tick to do its actions and ask its question. To make this work, the
+hardware ends a wait when the timer is 1 \emph{or less}. If it checked only for exactly 1, a 0 would
+count down past zero, wrap around to 65{,}535, and hold the row for a very long time.
 
 \begin{figure}[!ht]
 \centering
@@ -501,6 +507,13 @@ A program must also cope with a host that is late. For example, the \itoc{} prog
 until the next byte arrives. The tables forget everything when the chip loses power, so the host
 loads them again at every start.
 
+% Reset rule: proposed, not confirmed by Lily yet. To change it, edit this paragraph
+% and the comment above PIN_GROUPS in chip_defs.py.
+\textbf{After a reset, the chip stays quiet until the host loads it.} All four engines are stopped, every
+pin map says ``not connected'', and the 8 two-way pins are not driven. The 7 output-only pins cannot let
+go of a wire, so they are high, which is how a UART wire and an SPI select wire rest. The level of
+\code{chip\_to\_host} after a reset and between packets is not decided yet.
+
 \subsection{Example: the lookup table for UART send}
 \label{sec:uart}
 
@@ -666,7 +679,8 @@ step and the test that ends it.
  & Module & What it does & The test that ends this step \\
 \midrule
 1 & Timer & Counts down from a loaded number and says when it is done.
-  & A wait of $W$ lasts exactly $W$ ticks and not one more. Try 1, 2, 521 and 65{,}535. \\\addlinespace[4pt]
+  & A wait of $W$ lasts exactly $W$ ticks and not one more. Try 1, 2, 521 and 65{,}535. A wait of 0
+    lasts 1 tick. \\\addlinespace[4pt]
 2 & Bit counter & Clears, counts, and says when it reaches the target.
   & Try several targets. Clear and count together must clear. \\\addlinespace[4pt]
 3 & Shift register & Loads a byte, shifts it out one bit at a time, and takes in pin D.
