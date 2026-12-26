@@ -1,0 +1,820 @@
+% A loadable state machine: the design, and the steps to build it.
+% Complete document: compiles on its own with pdflatex or on Overleaf.
+\documentclass[11pt]{article}
+\usepackage[hmargin=1in,top=0.9in,bottom=0.95in]{geometry}
+\usepackage[T1]{fontenc}
+\usepackage{lmodern}
+\usepackage{microtype}
+\usepackage{booktabs}
+\usepackage{array}
+\usepackage{tabularx}
+\usepackage{colortbl}
+\usepackage{tikz}
+\usetikzlibrary{arrows.meta,positioning,calc,automata}
+\usepackage{enumitem}
+\setlist{itemsep=2pt,topsep=4pt,parsep=1pt}
+\usepackage{caption}
+\usepackage{placeins}
+\captionsetup{font=small,labelfont=bf}
+\usepackage[hidelinks]{hyperref}
+\frenchspacing
+
+% ---- colours: anything tinted blue is loaded, anything white is fixed hardware
+\definecolor{loadfill}{RGB}{221,233,247}
+\definecolor{loadline}{RGB}{38,84,140}
+\newcommand{\nx}[1]{\textcolor{loadline}{\textbf{#1}}}   % a stored next-row number
+\newcommand{\itoc}{I\textsuperscript{2}C}
+\newcommand{\code}[1]{\texttt{#1}}
+
+\tikzset{
+  >={Stealth[length=2.2mm]},
+  box/.style={draw, rounded corners=2pt, align=center, font=\footnotesize, inner sep=3pt},
+  hw/.style={box, fill=white},
+  ld/.style={box, fill=loadfill, draw=loadline},
+  outside/.style={box, densely dashed, fill=white},
+  lbl/.style={font=\scriptsize, align=center, inner sep=1.5pt},
+  wire/.style={->, semithick},
+  loop wire/.style={->, very thick},
+}
+
+\newcolumntype{L}[1]{>{\raggedright\arraybackslash}p{#1}}
+\newcommand{\file}[1]{\texttt{#1}}
+
+\title{\vspace{-1.6cm}A Loadable State Machine for Serial Protocols\\[4pt]
+\large Design and Build Steps}
+\author{Lily}
+\date{December 2026\vspace{-0.5cm}}
+
+\begin{document}
+\maketitle
+
+% =====================================================================
+\section{Design}
+
+\subsection{Overview}
+
+Any serial protocol can be drawn as a state diagram: a circle for each step, and arrows
+showing which step comes next. This chip stores that diagram as \emph{data}. Each circle
+becomes one row of a lookup table. The row says what to do in that step, which yes/no
+question to ask, and which row to go to for each answer. The hardware only knows how to
+follow a table, so loading a different table gives the chip a different protocol.
+
+One rule runs through the whole design: \textbf{no hard-coded numbers}. Wait lengths, bit
+counts, pin choices and bit order are all registers that are loaded along with the table.
+
+Figure~\ref{fig:chip} shows the whole chip. Four identical \emph{engines} share one row
+table and one action table. Each engine is a complete state machine with its own state
+register, timer, bit counter and shift register, so four protocols can run at the same
+moment without disturbing each other.
+
+\begin{figure}[!ht]
+\centering
+\begin{tikzpicture}
+  % outside the chip
+  \node[hw, minimum width=2.1cm, minimum height=1.1cm] (lap) at (0,1.5)
+    {Laptop\\[-1pt]\scriptsize assembler script};
+  \node[hw, minimum width=2.1cm, minimum height=1.1cm] (host) at (0,-0.55)
+    {Host\\[-1pt]\scriptsize RP2350 on board};
+  \draw[wire] (lap) -- node[lbl, right] {USB} (host);
+  % chip outline
+  \draw[rounded corners=5pt, thick] (1.65,3.0) rectangle (13.45,-3.05);
+  \node[font=\footnotesize\bfseries, anchor=north west] at (1.8,2.92) {The chip};
+  % loader and shared tables
+  \node[hw, minimum width=1.4cm, minimum height=1.1cm] (load) at (2.75,-0.55) {Host\\port};
+  \node[ld, minimum width=2.6cm, minimum height=1.5cm] (rows) at (5.6,0.75)
+    {\textbf{Row table}\\64 rows of 25 bits};
+  \node[ld, minimum width=2.6cm, minimum height=1.1cm] (acts) at (5.6,-1.3)
+    {\textbf{Action table}\\16 patterns};
+  \draw[wire, <->] (host) -- (load);
+  \draw[wire] (load.east) -- ++(0.4,0) |- (rows.west);
+  \draw[wire] (load.east) -- ++(0.4,0) |- (acts.west);
+  % engines
+  \draw[densely dashed, rounded corners=3pt] (7.7,2.6) rectangle (11.15,-2.2);
+  \node[lbl, anchor=north] at (9.425,2.55) {four identical engines};
+  \foreach \i/\y/\p in {0/1.6/UART send, 1/0.55/UART receive, 2/-0.5/SPI, 3/-1.55/\itoc}
+    \node[hw, minimum width=2.95cm, minimum height=0.88cm] (e\i) at (9.425,\y)
+      {\textbf{Engine \i}\\[-1pt]\scriptsize \p};
+  \draw[wire] (rows.east) -- (7.7,0.75);
+  \draw[wire] (acts.east) -- (7.7,-1.3);
+  % pins
+  \node[ld, minimum width=1.4cm, minimum height=4.8cm] (map) at (12.4,0.2)
+    {\textbf{Pin}\\\textbf{map}\\[3pt]\scriptsize which\\[-2pt]\scriptsize engine\\[-2pt]\scriptsize uses\\[-2pt]\scriptsize which\\[-2pt]\scriptsize pin};
+  \draw[wire, <->] (11.15,0.2) -- (map.west);
+  \draw[wire, <->] (map.east) -- ++(1.0,0) node[lbl, right, align=left] {other\\devices};
+  % host bytes
+  \draw[wire, <->] (load.south) |- (9.425,-2.65) -- (9.425,-2.2);
+  \node[lbl, anchor=south] at (5.6,-2.63) {bytes to send and bytes received};
+\end{tikzpicture}
+\caption{The whole chip. Blue parts are loaded for each protocol. White parts are
+fixed hardware. The protocols named inside the engines are only an example, since any
+engine can run any protocol.}
+\label{fig:chip}
+\end{figure}
+
+\subsection{One engine}
+
+Figure~\ref{fig:engine} shows the inside of one engine. The thick line is the loop that
+chooses the next step. (A \emph{mux} is a switch that passes on one of its inputs, and its
+\emph{select} says which one.)
+
+\begin{enumerate}
+  \item The \textbf{state register} holds the number of the current row. It is the select of
+    the row muxes, so all the fields of that row come out.
+  \item The row's \textbf{condition index} is the select of the condition mux. It picks one
+    of 16 live yes/no signals, such as ``is pin D high?''. The chosen signal is the
+    \textbf{condition result}.
+  \item The condition result is the select of the \textbf{next mux}, which passes on either
+    the row's next-if-yes number or its next-if-no number.
+  \item On the next clock tick the state register saves that number, and the new row takes
+    over.
+\end{enumerate}
+
+The right side of the figure is where data moves, and a byte can be followed in both directions.
+
+\begin{itemize}
+  \item \textbf{Sending} goes up the left lane. The \code{load} action copies a byte from the host into
+    the shift register, and the byte leaves one bit at a time on pin A.
+  \item \textbf{Receiving} comes down the right lane. Each bit arrives on pin D and passes through two
+    flip-flops, and the \code{shift} action moves it into the shift register. After 8 bits, the
+    \code{give} action hands the finished byte to the host.
+\end{itemize}
+
+\noindent Both directions use the same shift register. Each shift moves one bit out and one bit in, which
+is how SPI sends and receives at the same time.
+
+\begin{figure}[!ht]
+\centering
+\begin{tikzpicture}
+  % state register and table
+  \node[hw, minimum width=1.65cm, minimum height=1.5cm] (st) at (0.83,-2.75)
+    {\textbf{State}\\\textbf{register}\\\scriptsize current row};
+  \node[ld, inner xsep=1pt, minimum width=1.5cm, minimum height=10.25cm] (tab) at (3.2,-2.75)
+    {\textbf{Row}\\\textbf{table}\\[4pt]\scriptsize with the\\[-2pt]\scriptsize muxes that\\[-2pt]\scriptsize read one\\[-2pt]\scriptsize row};
+  \draw[loop wire] (st) -- node[lbl, above] {select} (tab);
+  % the fields of the current row, in stored order; \w is the height of the outgoing wire
+  \foreach \a/\b/\w/\t in {2.375/1.0/1.75/{pins}, 1.0/-1.95/-0.6/{action\\index},
+      -1.95/-4.3/-3.45/{wait\\index}, -4.3/-5.85/-5.2/{condition\\index},
+      -5.85/-6.85/-6.4/{next-if-yes}, -6.85/-7.875/-7.35/{next-if-no}}
+    { \draw[loadline, fill=loadfill] (4.35,\a) rectangle (6.0,\b);
+      \node[font=\footnotesize, align=center] at (5.175,\w) {\t}; }
+  \draw[loop wire] (tab.east) -- (4.35,-2.75);
+  \node[lbl, above] at (5.175,2.4) {current row};
+  % data path: outside wires, pins, shift register, host bytes
+  \node[outside, minimum width=4.3cm, minimum height=0.85cm] (od) at (11.85,3.4)
+    {\textbf{Other devices}\\[-1pt]\scriptsize wires, through the pin map};
+  \node[hw, inner xsep=1pt, minimum width=2.0cm, minimum height=0.9cm] (po) at (10.7,1.75)
+    {\textbf{Pin outputs}\\[-1pt]\scriptsize A, B and C};
+  \node[hw, inner xsep=1pt, minimum width=2.1cm, minimum height=0.9cm] (pi) at (12.95,1.75)
+    {\textbf{Pin inputs}\\[-1pt]\scriptsize 2 flip-flops each};
+  \node[hw, minimum width=4.3cm, minimum height=0.9cm] (sr) at (11.85,0.15)
+    {\textbf{Shift register}\\[-1pt]\scriptsize one byte, moved bit by bit};
+  \node[hw, minimum width=4.3cm, minimum height=1.15cm] (hb) at (11.85,-1.45)
+    {\textbf{Host bytes}\\[-1pt]\scriptsize one to send, one received};
+  \draw[wire] (po.north) -- node[lbl, left] {sending} (po.north |- od.south);
+  \draw[wire] (pi.north |- od.south) -- node[lbl, right] {receiving} (pi.north);
+  \draw[wire] (po.south |- sr.north) -- node[lbl, right] {pin A} (po.south);
+  \draw[wire] (pi.south) -- node[lbl, left] {pin D} (pi.south |- sr.north);
+  \draw[wire] (po.south |- hb.north) -- node[lbl, right] {byte} (po.south |- sr.south);
+  \draw[wire] (pi.south |- sr.south) -- node[lbl, left] {byte} (pi.south |- hb.north);
+  \draw[wire] (6.0,1.75) -- node[lbl, above] {levels for pins A, B and C} (po.west);
+  % actions
+  \node[ld, minimum width=1.95cm, minimum height=0.9cm] (at) at (7.4,-0.6) {\textbf{Action table}\\[-1pt]\scriptsize 16 patterns};
+  \node[hw, minimum width=2.1cm, minimum height=0.6cm] (bc) at (10.75,-2.6) {\textbf{Bit counter}};
+  \draw[wire] (6.0,-0.6) -- (at.west);
+  \draw[semithick] (at.east) -- (8.75,-0.6);
+  \draw[wire] (8.75,-0.6) |- node[lbl, above, pos=0.7] {shift} (sr.west);
+  \draw[wire] (8.75,-0.6) |- node[lbl, above, pos=0.7] {load} node[lbl, below, pos=0.7] {give} (hb.west);
+  \draw[wire] (8.75,-1.45) |- node[lbl, above, pos=0.7] {count} (bc.west);
+  \fill (8.75,-0.6) circle (1.4pt) (8.75,-1.45) circle (1.4pt) (8.75,-2.6) circle (1.4pt);
+  % waits
+  \node[ld, minimum width=1.95cm, minimum height=0.9cm] (wt) at (7.4,-3.45) {\textbf{Wait table}\\[-1pt]\scriptsize 4 numbers};
+  \node[hw, minimum width=2.1cm, minimum height=0.75cm] (tm) at (10.75,-3.45) {\textbf{Timer}};
+  \draw[wire] (6.0,-3.45) -- (wt.west);
+  \draw[wire] (wt.east |- 0,-3.6) -- node[lbl, below] {how long} (tm.west |- 0,-3.6);
+  \draw[wire] (8.75,-2.6) |- node[lbl, above, pos=0.7] {start} (tm.west |- 0,-3.25);
+  % condition mux and the signals coming back
+  \node[hw, minimum width=1.95cm, minimum height=0.95cm] (cm) at (8.1,-5.2) {\textbf{Condition}\\\textbf{mux}};
+  \draw[loop wire] (6.0,-5.2) -- node[lbl, above] {select} (cm.west);
+  \draw[wire] (pi.east) -- (14.35,1.75) -- (14.35,-4.35) -- node[lbl, above, pos=0.5] {16 condition signals} (8.1,-4.35) -- (cm.north);
+  \foreach \n/\y in {sr/0.15, hb/-1.85, bc/-2.6, tm/-3.45}
+    { \draw[semithick] (\n.east |- 0,\y) -- (14.35,\y); \fill (14.35,\y) circle (1.4pt); }
+  % host: its two wires hop over the condition signals, with no connection
+  \node[outside, inner xsep=1pt, minimum width=1.6cm, minimum height=1.15cm] (ho) at (15.65,-1.25)
+    {\textbf{Host}\\[-1pt]\scriptsize through the\\[-2pt]\scriptsize host port};
+  \draw[wire] (ho.west |- 0,-1.05) -- (14.45,-1.05) arc (0:180:0.1) -- (hb.east |- 0,-1.05);
+  \draw[wire] (hb.east |- 0,-1.45) -- (14.25,-1.45) arc (180:0:0.1) -- (ho.west |- 0,-1.45);
+  % next mux and the loop back
+  \node[hw, minimum width=1.5cm, minimum height=1.9cm] (nm) at (11.85,-6.87) {\textbf{Next}\\\textbf{mux}};
+  \draw[loop wire] (cm.east) -- node[lbl, above, pos=0.45] {condition result} (11.85,-5.2)
+    -- node[lbl, right] {select} (nm.north);
+  \draw[loop wire] (6.0,-6.4) -- (nm.west |- 0,-6.4);
+  \draw[loop wire] (6.0,-7.35) -- (nm.west |- 0,-7.35);
+  \draw[loop wire] (nm.south) -- (11.85,-8.4) -- node[lbl, above, pos=0.5]
+    {next row number, saved on the next clock tick} (0.83,-8.4) -- (st.south);
+\end{tikzpicture}
+\caption{Inside one engine. The thick line is the loop that chooses the next row. Dashed boxes are
+outside the engine. All inputs go to the condition mux, so a row can ask about any pin. Pin D also
+goes to the shift register, which collects a received byte bit by bit. The row table and action table
+are the shared ones from Figure~\ref{fig:chip}.}
+\label{fig:engine}
+\end{figure}
+
+\subsection{What one row holds}
+
+Table~\ref{tab:row} lists the six fields. They are stored in the same order as a line of the
+program text: first what to do, then where to go next. The row number is not stored, because a row's
+number is simply its position in the table. The table has 64 rows, so it takes
+$64\times25=1600$ flip-flops and is the largest part of the chip.
+
+\begin{table}[!ht]
+\centering\small
+\caption{The six fields of a row, in the order they are stored, starting from the top bit.}
+\label{tab:row}
+\begin{tabular}{@{}lcl@{}}
+\toprule
+Field & Bits & What it says \\
+\midrule
+Pins            & 3 & the levels to put on pins A, B and C \\
+Action index    & 4 & which pattern in the action table to switch on \\
+Wait index      & 2 & which of the 4 numbers in the wait table to use \\
+Condition index & 4 & which of the 16 condition signals to look at \\
+Next-if-yes     & 6 & the row to go to if the answer is yes (0 to 63) \\
+Next-if-no      & 6 & the row to go to if the answer is no \\
+\midrule
+Total           & 25 & \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+Two of these fields are short indexes into smaller tables, which keeps the rows short.
+
+\begin{itemize}
+  \item The \textbf{wait table} holds four 16-bit numbers, W0 to W3, for each engine. A row
+    only says which one to use.
+  \item The \textbf{action table} holds 16 patterns. Each pattern is ten on/off switches, one
+    for each single action in Table~\ref{tab:menu}. Everything that is switched on happens in
+    the same tick.
+\end{itemize}
+
+\begin{table}[!ht]
+\centering\small
+\caption{The menu built into the hardware. A row can switch on any mix of actions and always
+looks at one condition.}
+\label{tab:menu}
+\begin{tabular}[t]{@{}rl@{}}
+\toprule
+Bit & Single action (10) \\
+\midrule
+0 & start the timer \\
+1 & hold this row until the timer is done \\
+2 & put the current data bit on pin A \\
+3 & keep pin A as it was \\
+4 & shift the data by one bit, taking in pin D \\
+5 & count one bit \\
+6 & clear the bit count \\
+7 & load the next byte from the host \\
+8 & give the received byte to the host \\
+9 & raise a flag for the host or another engine \\
+\bottomrule
+\end{tabular}\hspace{1.2cm}
+\begin{tabular}[t]{@{}rl@{}}
+\toprule
+Index & Condition signal (16) \\
+\midrule
+0 & always yes \\
+1 & timer done \\
+2--5 & pin A, B, C or D is high \\
+6 & bit count has reached its target \\
+7 & current data bit is 1 \\
+8 & host has a byte to send \\
+9--10 & host flag 1, host flag 2 \\
+11 & received byte equals a loaded value \\
+12 & checksum matches (optional extra) \\
+13 & another engine's flag is up \\
+14 & pin E is high \\
+15 & spare \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\subsection{How long a row lasts}
+
+A row's actions happen on its first tick, and its question is asked on its last tick. A row
+that starts the timer and holds lasts exactly as many ticks as its wait number says, except when
+that number is 0. Any other row lasts one tick. Figure~\ref{fig:time} shows this for a row that
+waits 521 ticks.
+
+\textbf{A wait of 0 acts as if the row had no wait.} The row still lasts one tick, the same as a wait of
+1, because every row needs a tick to do its actions and ask its question. To make this work, the
+hardware ends a wait when the timer is 1 \emph{or less}. If it checked only for exactly 1, a 0 would
+count down past zero, wrap around to 65{,}535, and hold the row for a very long time.
+
+\begin{figure}[!ht]
+\centering
+\begin{tikzpicture}
+  \draw[fill=loadfill, draw=loadline] (0,0) rectangle (1.3,0.65);
+  \draw[fill=white, draw=loadline] (1.3,0) rectangle (8.2,0.65);
+  \draw[fill=loadfill, draw=loadline] (8.2,0) rectangle (9.5,0.65);
+  \draw[densely dashed, loadline] (9.5,0) -- (11.2,0) (9.5,0.65) -- (11.2,0.65);
+  \draw[densely dashed, loadline] (-1.6,0) -- (0,0) (-1.6,0.65) -- (0,0.65);
+  \node[font=\footnotesize] at (0.65,0.325) {tick 1};
+  \node[font=\footnotesize] at (4.75,0.325) {hold: the pins do not change};
+  \node[font=\footnotesize] at (8.85,0.325) {tick 521};
+  \node[font=\footnotesize] at (-0.85,0.325) {last row};
+  \node[font=\footnotesize] at (10.4,0.325) {next row};
+  \draw[wire] (0.65,-0.55) node[lbl, below] {actions happen and\\the timer starts} -- (0.65,0);
+  \draw[wire] (8.85,-0.55) node[lbl, below] {the question is asked and\\the next row is chosen} -- (8.85,0);
+  \draw[<->, semithick] (0,0.95) -- node[lbl, above] {the wait number, exactly} (9.5,0.95);
+\end{tikzpicture}
+\caption{The life of one row.}
+\label{fig:time}
+\end{figure}
+
+If a pattern asks for two things that clash, there is a fixed winner: load wins over shift, clear
+wins over count, and the data bit wins over keep.
+
+\FloatBarrier
+\subsection{Pins and settings}
+
+A few choices stay the same for a whole protocol, so each engine stores them once, as settings:
+
+\begin{itemize}
+  \item the first row to run, and the bit count target;
+  \item the \textbf{pin map}, which says which real pins are A, B, C, D and E;
+  \item three \textbf{listen-only} bits, one each for A, B and C;
+  \item which end of a byte goes first, and the levels the pins rest at while the engine is
+    stopped;
+  \item whether ``high'' means driving the wire or letting it go. \itoc{} needs the letting-go
+    kind, which only the 8 two-way pins can do;
+  \item for later, the byte that condition 11 compares with, and the engine that condition 13 watches.
+\end{itemize}
+
+Every input pin passes through two flip-flops before anything uses it. The outside world can
+change a wire at any instant, and the second flip-flop makes sure the rest of the chip only sees
+a clean 0 or 1.
+
+\subsection{Which pins send and which listen}
+\label{sec:pins}
+
+Each engine has five pins. \textbf{A, B and C normally send}: the row sets their levels. \textbf{D
+and E always listen}. When a protocol needs more inputs, the listen-only setting turns A, B or C
+into an input too. The engine then never drives that pin, and rows read it with the conditions they
+already have, such as ``is B high?''. This matters most when the \emph{other} device is in charge,
+because then the clock and the select wire are inputs. Table~\ref{tab:pins} shows how six programs
+use the same five pins.
+
+\begin{table}[!ht]
+\centering\small
+\caption{How six programs use one engine's pins. Grey cells listen. SPI listener is the chip acting
+as the device that answers, so another chip controls the clock.}
+\label{tab:pins}
+\newcommand{\li}[1]{\cellcolor{black!10}#1}
+\begin{tabular}{@{}lccccc@{}}
+\toprule
+Program & A & B & C & D & E \\
+\midrule
+UART send           & TX   & --   & --     & --       & -- \\
+UART receive        & --   & --   & --     & \li{RX}  & -- \\
+SPI                 & MOSI & SCLK & SELECT & \li{MISO} & -- \\
+SPI with ready wire & MOSI & SCLK & SELECT & \li{MISO} & \li{READY} \\
+SPI listener        & MISO & \li{SCLK} & \li{SELECT} & \li{MOSI} & -- \\
+\itoc{}             & SDA  & SCL  & --     & \li{SDA} & -- \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\itoc{} sends and listens on the same two wires. It lets go of a wire to send ``high'', so it can
+also read what the other device puts there.
+
+\medskip
+\noindent These limits remain:
+
+\begin{itemize}
+  \item \textbf{Data has one way in and one way out.} Only D feeds the shift register and only A sends
+    from it. The other pins can be checked or set, but they cannot carry the data byte. Protocols that
+    move several data bits at once, such as quad SPI, do not fit.
+  \item \textbf{An engine has five pins and can send on three of them at most.}
+  \item \textbf{The direction is fixed when the program is loaded.} A row cannot turn a listen-only pin
+    into a sending pin. A wire that must do both needs the letting-go setting, as in \itoc{}.
+  \item \textbf{Letting go is one setting for all the pins an engine sends on.} It works only on the 8
+    two-way pins, and each wire needs a pull-up resistor.
+  \item \textbf{All four engines share 20 real pins:} 5 that listen, 7 that send and 8 two-way. Two
+    engines may listen on the same pin.
+  \item \textbf{Answering takes time.} An input is seen two ticks late, and the program needs a few more
+    ticks to react. In the Python model, the SPI listener keeps up with a clock of about 3\,MHz.
+    The host must also supply the answer byte before the other device starts its clock.
+\end{itemize}
+
+\subsection{Loading a protocol and passing bytes}
+
+A program is plain text with one line per row. A Python script, the assembler, turns each line
+into 25 bits. The microcontroller on the demo board (an RP2350) then talks to the chip's
+\textbf{host port}, which uses four pins: \code{enable} (\code{ui\_in[0]}), \code{clock}
+(\code{ui\_in[1]}), \code{host\_to\_chip} (\code{ui\_in[2]}) and \code{chip\_to\_host}
+(\code{uo\_out[3]}). That leaves 5 inputs, 7 outputs and all 8 two-way pins for protocols. Each packet
+is an 8-bit address followed by up to 32 bits of data, and the address says what is being written or
+read (Table~\ref{tab:addr}).
+
+A packet lasts while \code{enable} is low, and a write takes effect when it goes high again. The
+highest bit travels first. The data is always a whole number of bytes, with zeros in front if needed, so
+a 25-bit row is sent as 7 zeros followed by the row. This is the common SPI format, and the four pins
+were picked because on the demo board they all reach the same built-in SPI unit of the RP2350.
+
+\begin{table}[!ht]
+\centering\small
+\caption{What each host address reaches. The letter $e$ is the engine number, 0 to 3.}
+\label{tab:addr}
+\begin{tabular}{@{}ll@{}}
+\toprule
+Address & What is there \\
+\midrule
+0 to 63            & the 64 rows of the row table \\
+64 to 79           & the 16 patterns of the action table \\
+$128+16e+0$ to $3$ & wait numbers W0 to W3 of engine $e$ \\
+$128+16e+4$        & pin map of engine $e$, with its listen-only bits \\
+$128+16e+5$        & the other settings of engine $e$ \\
+$128+16e+6$        & control: run or stop engine $e$, host flags 1 and 2, and clearing the warnings \\
+$128+16e+8$        & the next byte for engine $e$ to send \\
+$128+16e+9$        & read back: status of engine $e$ and its last received byte \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\begin{table}[!ht]
+\centering\small
+\caption{What each bit means at the four engine addresses that hold more than one thing. Bits that are not
+listed are spare. The bits of A, B and C are in that order, with A highest.}
+\label{tab:bits}
+\begin{tabular}[t]{@{}rl@{}}
+\toprule
+Bit & \textbf{Status} (chip to host, 16 bits) \\
+\midrule
+13 & \code{at\_start}: on the start row \\
+12 & \code{rx\_overflow}: a received byte was lost \\
+11 & \code{tx\_overflow}: a byte from the host was lost \\
+10 & \code{flag}: the program raised its flag \\
+9 & \code{rx\_full}: the received byte is new \\
+8 & \code{tx\_full}: a byte still waits to be sent \\
+7--0 & \code{rx\_byte}: the received byte \\
+\midrule
+Bit & \textbf{Control} (host to chip, 8 bits) \\
+\midrule
+6 & \code{clear\_send\_byte}: drop the waiting byte \\
+5 & \code{clear\_rx\_overflow} \\
+4 & \code{clear\_tx\_overflow} \\
+3 & \code{clear\_flag} \\
+2, 1 & \code{host\_flag2}, \code{host\_flag1} \\
+0 & \code{run}: 1 runs, 0 stops \\
+\bottomrule
+\end{tabular}\hspace{0.9cm}
+\begin{tabular}[t]{@{}rl@{}}
+\toprule
+Bit & \textbf{Pin map} (host to chip, 32 bits) \\
+\midrule
+27--25 & \code{listen}: A, B, C only listen \\
+24--20 & \code{pin\_A} \\
+19--15 & \code{pin\_B} \\
+14--10 & \code{pin\_C} \\
+9--5 & \code{pin\_D} \\
+4--0 & \code{pin\_E} \\
+\midrule
+Bit & \textbf{Settings} (host to chip, 32 bits) \\
+\midrule
+30--29 & \code{watch\_engine}: for condition 13 \\
+28--26 & \code{idle}: resting levels of A, B, C \\
+25 & \code{let\_go}: high means let go \\
+24 & \code{high\_first}: highest bit goes first \\
+23--16 & \code{match\_byte}: for condition 11 \\
+13--8 & \code{bit\_target}: bits to count \\
+5--0 & \code{start\_row}: first row to run \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+Table~\ref{tab:bits} shows how the bits at the last addresses are used. In the pin map, each pin takes
+5 bits: two for the group (\code{00} not connected, \code{01} input, \code{10} output, \code{11} two-way)
+and three for its number in that group. The four \code{clear} bits act once, when a 1 is written.
+
+Each engine has room for one byte waiting to be sent and one byte received. The chip never speaks
+first, so the host reads the status again and again. It gives the next byte when \code{tx\_full} is 0, and it
+takes the received byte when \code{rx\_full} is 1, which also empties that buffer. \textbf{If a byte arrives
+when its buffer is full, the old byte is kept, the new one is ignored, and an overflow bit warns the
+host} until the host clears it. When \code{at\_start} is 1 and \code{tx\_full} is 0, everything has been
+sent. The SPI listener is an exception: it waits on two rows in turn, so there the host looks at
+\code{rx\_full} and the flag instead.
+
+A program must also cope with a host that is late. For example, the \itoc{} program holds its clock low
+until the next byte arrives. The tables forget everything when the chip loses power, so the host
+loads them again at every start.
+
+% Reset rule: proposed, not confirmed by Lily yet. To change it, edit this paragraph
+% and the comment above PIN_GROUPS in chip_defs.py.
+\textbf{After a reset, the chip stays quiet until the host loads it.} All four engines are stopped, every
+pin map says ``not connected'', and the 8 two-way pins are not driven. The 7 output-only pins cannot let
+go of a wire, so they are high, which is how a UART wire and an SPI select wire rest. The level of
+\code{chip\_to\_host} after a reset and between packets is not decided yet.
+
+\subsection{Example: the lookup table for UART send}
+\label{sec:uart}
+
+A UART wire rests high. To send a byte, the sender pulls it low for one bit time (the start
+bit), sends 8 data bits with the lowest bit first, and holds it high for one bit time (the stop
+bit). Figure~\ref{fig:uart} draws this as a state diagram with four steps.
+
+\begin{figure}[!ht]
+\centering
+\begin{tikzpicture}[every state/.style={draw, circle, minimum size=1.85cm, align=center,
+    inner sep=0pt, font=\footnotesize}, node distance=2.0cm]
+  \node[state] (s0) {\textbf{row 0}\\idle\\TX high};
+  \node[state, right=of s0] (s1) {\textbf{row 1}\\start bit\\TX low};
+  \node[state, right=of s1] (s2) {\textbf{row 2}\\data bit\\TX = bit};
+  \node[state, right=of s2] (s3) {\textbf{row 3}\\stop bit\\TX high};
+  \draw[wire] (s0) -- node[lbl, above] {host has a\\byte: \nx{1}} (s1);
+  \draw[wire] (s0) edge[loop above] node[lbl, above] {no byte: \nx{0}} (s0);
+  \draw[wire] (s1) -- node[lbl, above] {always: \nx{2}} (s2);
+  \draw[wire] (s2) edge[loop above] node[lbl, above] {not yet 8 bits: \nx{2}} (s2);
+  \draw[wire] (s2) -- node[lbl, above] {8 bits\\done: \nx{3}} (s3);
+  \draw[wire] (s3.south) to[bend left=18] node[lbl, below] {always: \nx{0}} (s0.south);
+\end{tikzpicture}
+\caption{UART send as a state diagram. The blue numbers are the next rows. They are
+stored in the table and are not wired into the chip.}
+\label{fig:uart}
+\end{figure}
+
+\medskip
+\noindent\begin{minipage}{\linewidth}
+Written as a program, one line per row, it looks like this:
+
+\begin{quote}\small
+\begin{verbatim}
+0: TX high                       | if host_has_byte -> 1 else 0
+1: TX low, load, clear, wait W0  | -> 2
+2: TX bit, shift, count, wait W0 | if bits_done -> 3 else 2
+3: TX high, wait W0              | -> 0
+\end{verbatim}
+\end{quote}
+\end{minipage}
+
+\bigskip
+\noindent Table~\ref{tab:uart} is the same program as a lookup table, first in words and then as
+the bits that are loaded.
+
+\begin{table}[!ht]
+\centering\small
+\caption{The lookup table for UART send, in words (top) and as stored bits (middle). The
+bottom two are the small tables that its rows point into.}
+\label{tab:uart}
+\begin{tabular}{@{}cllcclcc@{}}
+\toprule
+Row & Step & TX pin & Action & Wait & Condition & Yes & No \\
+\midrule
+0 & idle      & high     & 0 & --  & host has a byte     & \nx{1} & \nx{0} \\
+1 & start bit & low      & 1 & W0  & always              & \nx{2} & \nx{2} \\
+2 & data bit  & data bit & 2 & W0  & bit count reached 8 & \nx{3} & \nx{2} \\
+3 & stop bit  & high     & 3 & W0  & always              & \nx{0} & \nx{0} \\
+\bottomrule
+\end{tabular}
+
+\vspace{10pt}
+\begin{tabular}{@{}ccccccc@{}}
+\toprule
+Row & Pins ABC & Action & Wait & Condition & Next-if-yes & Next-if-no \\
+\midrule
+0 & \code{100} & \code{0000} & \code{00} & \code{1000} & \code{000001} & \code{000000} \\
+1 & \code{000} & \code{0001} & \code{00} & \code{0000} & \code{000010} & \code{000010} \\
+2 & \code{000} & \code{0010} & \code{00} & \code{0110} & \code{000011} & \code{000010} \\
+3 & \code{100} & \code{0011} & \code{00} & \code{0000} & \code{000000} & \code{000000} \\
+\bottomrule
+\end{tabular}
+
+\vspace{10pt}
+\begin{tabular}[t]{@{}cl@{}}
+\toprule
+Action & Switched on \\
+\midrule
+0 & nothing \\
+1 & load byte, clear bit count, start timer, hold \\
+2 & data bit on pin A, shift, count, start timer, hold \\
+3 & start timer, hold \\
+\bottomrule
+\end{tabular}\hspace{1.2cm}
+\begin{tabular}[t]{@{}cl@{}}
+\toprule
+Wait & Ticks \\
+\midrule
+W0 & 521 (one bit) \\
+W1 to W3 & not used \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+With a 60\,MHz clock and the common UART speed of 115{,}200 bits per second, one bit lasts
+$60{,}000{,}000/115{,}200\approx521$ ticks, so W0 is 521. Row 2 repeats until 8 bits have gone
+out, and only then does the answer become yes and lead to row 3.
+
+The other protocols are made the same way, with no change to the hardware. UART send takes 4
+rows, UART receive 7, SPI 5 and an \itoc{} controller 26. That is 42 of the 64 rows. An SPI listener
+takes 15 more and SPI with a ready wire takes 6, so all six programs fit in the table together, using
+63 rows and 15 of the 16 action patterns. Four of them can run at a time, one on each engine.
+
+\FloatBarrier   % keeps the tables above from drifting into the next section
+% =====================================================================
+\section{Build Steps}
+
+The work has three stages: write the Verilog (RTL), verify it, and turn it into a chip layout
+(backend). They overlap, because every module is tested before the next one is started, and a first
+layout is tried before the design is finished.
+
+\subsection{Before the first module}
+
+\begin{enumerate}
+  \item \textbf{Freeze the numbers.} Put the row format, action and condition numbers and host
+    addresses in one definitions file, \file{chip\_defs.py}. The Python model and the assembler read it
+    directly, and a small script, \file{make\_vh.py}, writes the same numbers to \file{chip\_defs.vh} for
+    the Verilog. Lily has agreed to these numbers, and the teammate's review is still to come.
+  \item \textbf{Have the Python model and assembler working.} The model says what the chip should
+    do in every tick, so the Verilog can be compared with it.
+  \item \textbf{Start from Tiny Tapeout's IHP Verilog template.} Set the size to 8x4 tiles and the
+    clock to 60\,MHz, and check that its automatic build passes before adding anything.
+\end{enumerate}
+
+\newpage
+\subsection{RTL: which module first}
+
+The order follows one rule: \textbf{build a module only after everything it needs has been built
+and tested.} Figure~\ref{fig:order} shows what depends on what, and Table~\ref{tab:rtl} gives each
+step and the test that ends it.
+
+\begin{figure}[!ht]
+\centering
+\begin{tikzpicture}[m/.style={hw, minimum width=2.45cm, minimum height=0.8cm},
+    ms/.style={font=\scriptsize\bfseries, text=loadline, align=center}]
+  \node[m] (t)  at (0,2.7)  {\textbf{1}\; timer};
+  \node[m] (b)  at (0,1.77)  {\textbf{2}\; bit counter};
+  \node[m] (s)  at (0,0.78)  {\textbf{3}\; shift register};
+  \node[m] (q)  at (0,-0.25) {\textbf{4}\; sequencer};
+  \node[m, minimum height=1.1cm] (e) at (3.8,1.2) {\textbf{5}\; engine};
+  \foreach \n in {t,b,s,q} \draw[wire] (\n.east) -- ++(0.55,0) |- (e.west);
+  \node[m, minimum width=3.0cm] (r)  at (7.4,2.7)  {\textbf{6}\; row table and\\action table};
+  \node[m, minimum width=3.0cm] (c)  at (7.4,1.55) {\textbf{7}\; engine settings};
+  \node[m, minimum width=3.0cm] (p)  at (7.4,0.55)  {\textbf{8}\; pin map};
+  \node[m, minimum width=3.0cm] (h)  at (7.4,-0.45) {\textbf{9}\; host port and\\byte buffers};
+  \node[m, minimum height=1.3cm] (top) at (11.6,1.2) {\textbf{10}\; top module\\\scriptsize four engines};
+  \draw[wire] (e.south) -- (3.8,-1.3) -| (top.south);
+  \foreach \n in {r,c,p,h} \draw[wire] (\n.east) -- ++(0.5,0) |- (top.west);
+  \node[ms] at (3.8,2.35) {milestone A\\UART send works};
+  \node[ms] at (7.4,3.65) {milestone B (after step 7)\\tables work, first layout};
+  \node[ms] at (11.6,2.55) {milestone C\\four protocols\\at once};
+\end{tikzpicture}
+\caption{The ten RTL steps. An arrow means ``is used by''.}
+\label{fig:order}
+\end{figure}
+
+\begin{table}[!ht]
+\centering\small
+\caption{The RTL steps in order. Each step is finished when its test passes.}
+\label{tab:rtl}
+\begin{tabular}{@{}r L{2.5cm} L{5.4cm} L{7.0cm}@{}}
+\toprule
+ & Module & What it does & The test that ends this step \\
+\midrule
+1 & Timer & Counts down from a loaded number and says when it is done.
+  & A wait of $W$ lasts exactly $W$ ticks and not one more. Try 1, 2, 521 and 65{,}535. A wait of 0
+    lasts 1 tick. \\\addlinespace[4pt]
+2 & Bit counter & Clears, counts, and says when it reaches the target.
+  & Try several targets. Clear and count together must clear. \\\addlinespace[4pt]
+3 & Shift register & Loads a byte, shifts it out one bit at a time, and takes in pin D.
+  & Send and receive a byte with the lowest bit first, then with the highest bit first. \\\addlinespace[4pt]
+4 & Sequencer & The loop in Figure~\ref{fig:engine}: state register, hold, condition mux and
+    next mux.
+  & For every condition, yes and no both go to the right row. A holding row stays put. \\\addlinespace[4pt]
+5 & Engine & Connects modules 1 to 4 and adds the pin outputs.
+  & \textbf{Milestone A.} The test supplies the rows of Table~\ref{tab:uart}, and a correct UART byte
+    comes out. \\
+\midrule
+6 & Row table and action table & Flip-flop tables with one write side and four read sides, one
+    per engine.
+  & Write every row, then read every row through all four read sides at once. \\\addlinespace[4pt]
+7 & Engine settings & Holds the wait table and the settings of one engine.
+  & \textbf{Milestone B.} One engine runs UART send, UART receive and SPI from the real tables.
+    Run a first layout now to see the area. \\
+\midrule
+8 & Pin map & Holds the two flip-flops of each input, and connects A to E to the real pins named in
+    the settings.
+  & Every engine can reach every pin. In letting-go mode, a pin is never driven high. A listen-only pin
+    is never driven at all. \\\addlinespace[4pt]
+9 & Host port and byte buffers & Receives packets, writes tables and settings, and passes bytes.
+  & Write every address through the four pins. Send bytes early, late and back to back. \\
+\midrule
+10 & Top module & Connects the shared parts and four engines to the chip's pins.
+  & \textbf{Milestone C.} Load everything through the pins, then run UART send, UART receive, SPI and
+    \itoc{} at once. \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+Modules 1 to 3 come first because they need nothing else and are easy to test. The sequencer comes
+next because it is the heart of the design. Building the engine before the tables means a real
+protocol is working early, and any mistake in the row format is found while it is still cheap to
+change. The top module comes last because it should only contain connections. Conditions 11 to 13 and
+other extras wait until milestone C has passed.
+
+\subsection{Verification: proving that it works}
+
+The module tests above show that each piece works alone. The checks below show that the pieces work
+together. The tests are written in Python with cocotb and run in the Icarus Verilog simulator, which
+is what the template already uses.
+
+\begin{enumerate}
+  \item \textbf{Compare with the Python model, tick by tick.} Give the Verilog and the model the
+    same table and the same inputs, and compare the state and the pins on every tick. Then repeat
+    with thousands of \emph{random} tables. This is the strongest check, because random tables do
+    things that nobody would think to write a test for.
+  \item \textbf{Talk to pretend devices.} Write a small Python model of the device on the other end
+    of each protocol. It should follow the protocol's own rules and share no code with the design.
+    Include the awkward cases: a UART sender that runs slightly fast or slow, an \itoc{} device that
+    does not answer, one that holds the clock low, and a host that is late with the next byte.
+  \item \textbf{Test the whole chip through its pins.} Load it through the host port, run four
+    protocols at once, and then stop one engine and give it a new protocol while the other three
+    keep running.
+  \item \textbf{Check that nothing was missed.} Tick off a list: every action used, every condition
+    answered both yes and no, every row written and read, every engine on every pin.
+  \item \textbf{Break it on purpose.} Put a small mistake into the Verilog and make sure a test
+    fails. If all the tests still pass, a test is missing.
+  \item \textbf{Prove a few rules (optional).} A formal tool can show that a rule holds for every
+    possible input, such as ``a letting-go pin is never driven high''.
+  \item \textbf{Try it on an FPGA.} Load the same Verilog into an FPGA board and connect it to a real
+    UART, SPI or \itoc{} device.
+\end{enumerate}
+
+\subsection{Backend: from Verilog to a layout}
+
+The backend is mostly automatic. When the project is pushed to GitHub, the template runs a set of
+tools called LibreLane, which goes through the stages in Table~\ref{tab:back}. The work is in reading
+the reports and deciding what to change.
+
+\begin{enumerate}
+  \item \textbf{Set it up.} List the source files, size, clock and pin names in \file{info.yaml}. In
+    \file{src/config.json}, change the clock period from 20\,ns to 16.67\,ns, which is 60\,MHz.
+  \item \textbf{Run it early.} Do the first run at milestone B, with a small temporary top module. The tables
+    are the largest part of the chip, so this run shows whether 64 rows fit.
+  \item \textbf{Read the reports and fix what fails}, using Table~\ref{tab:fix}. Run it again after
+    every large change to the design.
+  \item \textbf{Test the final gates.} Run the whole-chip tests again on the gates that came out of the
+    backend (\code{make -B GATES=yes}). This catches problems that plain Verilog hides, such as a
+    register that is used before it is given a value.
+  \item \textbf{Pass the precheck and submit.} Tiny Tapeout's precheck repeats the layout checks and
+    looks at the pins and the outline. When the GitHub build is all green, submit the project.
+\end{enumerate}
+
+\begin{table}[!ht]
+\centering\small
+\caption{The backend stages, in the order they run.}
+\label{tab:back}
+\begin{tabular}{@{}r L{3.1cm} L{5.9cm} L{5.05cm}@{}}
+\toprule
+ & Stage & What happens & What to look at \\
+\midrule
+1 & Synthesis & The Verilog becomes a list of real gates and flip-flops. & Total cell area, and no
+    accidental latches \\\addlinespace[4pt]
+2 & Floorplan & The chip outline, power wires and pin positions are set. & How full the area is \\\addlinespace[4pt]
+3 & Placement & Every gate gets a position. & Whether everything fits \\\addlinespace[4pt]
+4 & Clock tree & Buffers carry the clock to all flip-flops at nearly the same moment. & Area added by
+    the buffers \\\addlinespace[4pt]
+5 & Routing & Metal wires connect everything. & Crowded spots \\\addlinespace[4pt]
+6 & Timing check & The delay of every path is worked out with its real wires. & Setup and hold slack,
+    which must not be negative \\\addlinespace[4pt]
+7 & Layout checks & DRC checks that the factory can make the shapes. LVS checks that the layout matches
+    the circuit. & Zero errors in both \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\begin{table}[!ht]
+\centering\small
+\caption{What to do when the backend fails.}
+\label{tab:fix}
+\begin{tabular}{@{}L{4.6cm} L{10.35cm}@{}}
+\toprule
+Problem & What to change \\
+\midrule
+It does not fit & Use fewer rows first, since the row table is the largest part. After that,
+  raise the placement density setting a little. \\\addlinespace[4pt]
+Setup slack is negative (a path is too slow) & Find the slowest path in the report. It is likely to be
+  the thick loop in Figure~\ref{fig:engine}. Shorten it, or lower the clock speed. A slower clock only
+  changes the wait numbers, and those are loaded. \\\addlinespace[4pt]
+Hold slack is negative (a path is too fast) & Raise the hold margin settings, so the tools add small
+  delays. Slowing the clock does not help here. \\\addlinespace[4pt]
+DRC errors after routing & The wires are usually too crowded. Lower the density or make the design
+  smaller. \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+An early rough estimate puts the design at about 2{,}590 flip-flops and 0.29\,mm\textsuperscript{2} of
+cells, out of roughly 1\,mm\textsuperscript{2} available. About two thirds of that is the row table.
+Pin E and the listen-only setting are about 1\% of it.
+This is before the clock tree and the wiring, so the run at milestone B is what decides the final number
+of rows.
+
+\end{document}
